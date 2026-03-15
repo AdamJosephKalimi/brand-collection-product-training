@@ -958,35 +958,30 @@ Return ONLY valid JSON in this exact format:
 
             prompt = f"""{collection_context_block}{brand_context_block}Generate a collection introduction slide for {brand_name} — {collection_name}{f' ({full_label})' if full_label else ''}.
 
-This is for a brand training deck for retail staff. The slide should help staff understand
-the story behind this collection so they can speak to it authentically with customers.
+This is for a brand training deck for retail staff. Write as a fashion editor introducing
+this collection in a magazine — evocative, specific, and compelling.
 
 CRITICAL INSTRUCTIONS:
-- You MUST use SPECIFIC details from the reference material above (exact collection names,
-  exact color names, exact piece names, exact print names, exact prices).
-- Do NOT paraphrase or generalize. If the document says "dusty sage green", write "dusty sage green",
-  not "earth tones" or "forest greens".
-- Do NOT invent product names, piece names, or details that are not in the reference material.
-- If the reference material names specific pieces (e.g. jackets, jeans, coats), reference them
-  by their exact names as stated in the documents.
-- If the reference material mentions a collection name (e.g. "Concrete Gardens"), use that name.
-- Write up to 250 words but only write as much as necessary.
+- Write a SINGLE FLOWING NARRATIVE that tells the story of this collection. Do NOT repeat ideas.
+- Name SPECIFIC capsules from the visual analysis (e.g., "Cheshire Checks", "Albie Stripes", "Cargo Heavy Poplin").
+- Use EXACT color names from the material (e.g., "dusty rose", "olive green", "mustard yellow").
+- Reference specific prints, patterns, and artistic inspirations mentioned in the analysis.
+- Name specific garments or pieces when they appear (e.g., "the Aaron T-shirt", "Lucia dress").
+- Do NOT use generic phrases like "vibrant graphics" or "retro-inspired" — be specific about WHAT graphics, WHAT era.
+- The narrative should feel like one cohesive story, not separate bullet points restated.
 
 Return ONLY valid JSON in this exact format:
 {{
 "title": "Collection Introduction: {collection_name}",
-"collection_story": {{
-    "narrative": "2-3 sentence overview using SPECIFIC details from the reference material",
-    "creative_direction": "The creative vision — use exact quotes and details from the documents"
-}},
-"key_themes": {{
-    "color_palette": "List the EXACT color names from the reference material",
-    "prints_and_patterns": "Name the SPECIFIC prints and patterns from the documents",
-    "silhouettes": "Describe silhouettes using the language from the reference material"
-}},
-"highlights": [
-    "A specific key piece BY NAME with details from the reference material",
-    "Another specific highlight BY NAME from the reference material"
+"story": "4-6 sentences telling the collection's story. Name specific capsules, reference the creative inspiration, describe the mood and materials. This should read like a magazine introduction — evocative and specific, not generic.",
+"color_palette": ["exact color 1", "exact color 2", "exact color 3"],
+"signature_elements": [
+    "A specific capsule or pattern BY NAME with brief description",
+    "Another signature element BY NAME"
+],
+"key_pieces": [
+    "A specific piece BY NAME with what makes it special",
+    "Another key piece BY NAME"
 ]
 }}{self._language_instruction(language)}"""
 
@@ -994,7 +989,7 @@ Return ONLY valid JSON in this exact format:
 
             response = await self.llm_service.generate_json_completion(
                 prompt=prompt,
-                temperature=0.3,
+                temperature=0.5,
                 max_tokens=800
             )
 
@@ -1015,12 +1010,10 @@ Return ONLY valid JSON in this exact format:
                 "title": f"Collection Introduction: {collection_name}",
                 "content": {
                     "title": f"Collection Introduction: {collection_name}",
-                    "collection_story": {
-                        "narrative": f"The {collection_name} collection by {brand_name}.",
-                        "creative_direction": ""
-                    },
-                    "key_themes": {},
-                    "highlights": []
+                    "story": f"The {collection_name} collection by {brand_name}.",
+                    "color_palette": [],
+                    "signature_elements": [],
+                    "key_pieces": []
                 }
             }
 
