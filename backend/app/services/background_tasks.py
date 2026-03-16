@@ -630,17 +630,35 @@ async def process_collection_documents_task(
 
                 # Parse based on file type
                 file_ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
+                extracted_text = ''
+
                 if file_ext == 'pdf':
+                    # For PDFs, try text extraction first
                     parsed = await parser_service.parse_pdf(file_bytes, filename)
+                    extracted_text = parsed.get('extracted_text', '')
+
+                    # If minimal text extracted, use vision analysis instead
+                    # (Lookbooks/moodboards are often image-heavy with little text)
+                    if len(extracted_text.strip()) < 200:
+                        logger.info(f"PDF has minimal text ({len(extracted_text)} chars), using vision analysis")
+                        try:
+                            from .vision_analysis_service import vision_analysis_service
+                            extracted_text = await vision_analysis_service.analyze_pdf(pdf_bytes=file_bytes)
+                        except Exception as vision_error:
+                            logger.error(f"Vision analysis failed: {vision_error}, falling back to text extraction")
+                            # Keep whatever text we extracted
+                    else:
+                        logger.info(f"PDF has sufficient text ({len(extracted_text)} chars), using text extraction")
+
                 elif file_ext == 'docx':
                     parsed = await parser_service.parse_docx(file_bytes, filename)
+                    extracted_text = parsed.get('extracted_text', '')
                 elif file_ext == 'txt':
                     parsed = await parser_service.parse_txt(file_bytes, filename)
+                    extracted_text = parsed.get('extracted_text', '')
                 else:
                     logger.warning(f"Unsupported file type for RAG: {file_ext}, skipping {filename}")
                     continue
-
-                extracted_text = parsed.get('extracted_text', '')
                 if not extracted_text.strip():
                     logger.warning(f"No text extracted from context document {filename}, skipping")
                     continue
