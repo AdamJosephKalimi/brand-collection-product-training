@@ -689,7 +689,7 @@ async def process_collection_documents_task(
 
                     if file_ext == 'docx':
                         parsed = await parser_service.parse_docx(file_bytes, filename)
-                    elif file_ext == 'txt':
+                    elif file_ext in ('txt', 'md'):
                         parsed = await parser_service.parse_txt(file_bytes, filename)
                     else:
                         logger.warning(f"Unsupported file type for context doc: {file_ext}, skipping {filename}")

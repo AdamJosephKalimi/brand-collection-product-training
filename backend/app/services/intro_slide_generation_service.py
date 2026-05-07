@@ -16,6 +16,7 @@ from app.services.brand_service import brand_service
 from app.services.collection_service import collection_service
 from app.services.llm_service import llm_service
 from app.services.pinecone_service import pinecone_service
+from app.services.storage_service import storage_service
 
 logger = logging.getLogger(__name__)
 
@@ -956,7 +957,12 @@ Return ONLY valid JSON in this exact format:
             year_label = str(year) if year else ""
             full_label = f"{season_label} {year_label}".strip()
 
-            prompt = f"""{collection_context_block}{brand_context_block}Generate a collection introduction slide for {brand_name} — {collection_name}{f' ({full_label})' if full_label else ''}.
+            # Check if we have any reference material
+            has_context = bool(collection_context_block or brand_context_block)
+
+            if has_context:
+                # We have reference material - require specific details
+                prompt = f"""{collection_context_block}{brand_context_block}Generate a collection introduction slide for {brand_name} — {collection_name}{f' ({full_label})' if full_label else ''}.
 
 This is for a brand training deck for retail staff. Write as a fashion editor introducing
 this collection in a magazine — evocative, specific, and compelling.
@@ -982,6 +988,107 @@ Return ONLY valid JSON in this exact format:
 "key_pieces": [
     "A specific piece BY NAME with what makes it special",
     "Another key piece BY NAME"
+]
+}}{self._language_instruction(language)}"""
+            else:
+                # No Pinecone context - try vision analysis on line sheet as fallback
+                logger.warning(f"No Pinecone context for collection {collection_id} - attempting vision analysis fallback")
+                vision_context = ""
+
+                try:
+                    # Get line sheet document for this collection
+                    docs_ref = self.db.collection('collections').document(collection_id).collection('documents')
+                    docs = docs_ref.where('type', '==', 'line_sheet').limit(1).stream()
+
+                    line_sheet_doc = None
+                    for doc in docs:
+                        line_sheet_doc = doc.to_dict()
+                        break
+
+                    if line_sheet_doc and line_sheet_doc.get('storage_path'):
+                        logger.info(f"Found line sheet, running vision analysis...")
+
+                        # Download the PDF
+                        pdf_bytes = await storage_service.download_file(line_sheet_doc['storage_path'])
+
+                        # Run vision analysis (limit to first 5 pages for speed/cost)
+                        from app.services.vision_analysis_service import vision_analysis_service
+                        vision_result = await vision_analysis_service.process_context_document(
+                            pdf_bytes=pdf_bytes,
+                            max_pages=5,
+                            parallel_limit=3
+                        )
+                        vision_context = vision_result.get('combined_summary', '')
+                        logger.info(f"Vision analysis complete: {len(vision_context)} chars")
+                    else:
+                        logger.warning("No line sheet found for vision analysis fallback")
+
+                except Exception as vision_err:
+                    logger.error(f"Vision analysis fallback failed: {vision_err}")
+
+                if vision_context:
+                    # We have vision-derived context - use it
+                    vision_context_block = self._build_context_block(
+                        vision_context, label="LINE SHEET VISUAL ANALYSIS"
+                    )
+                    prompt = f"""{vision_context_block}Generate a collection introduction slide for {brand_name} — {collection_name}{f' ({full_label})' if full_label else ''}.
+
+This is for a brand training deck for retail staff. The slide should help staff understand
+the story behind this collection so they can speak to it authentically with customers.
+
+CRITICAL INSTRUCTIONS:
+- Use the visual analysis above to identify colors, patterns, fabrics, and silhouettes.
+- Extract SPECIFIC color names, pattern types, and fabric details from the analysis.
+- Do NOT invent product names or prices that aren't in the analysis.
+- Focus on the visual elements: colors, textures, prints, and overall aesthetic.
+- Write up to 200 words.
+
+Return ONLY valid JSON in this exact format:
+{{
+"title": "Collection Introduction: {collection_name}",
+"collection_story": {{
+    "narrative": "2-3 sentence overview based on the visual analysis",
+    "creative_direction": "The creative vision derived from the visual elements"
+}},
+"key_themes": {{
+    "color_palette": "List the specific colors observed in the visual analysis",
+    "prints_and_patterns": "List the specific patterns and prints observed",
+    "silhouettes": "Describe the silhouettes and fits observed"
+}},
+"highlights": [
+    "A key visual theme or standout element from the analysis",
+    "Another notable visual element from the collection"
+]
+}}{self._language_instruction(language)}"""
+                else:
+                    # No vision context either - generate truly generic content
+                    prompt = f"""Generate a collection introduction slide for {brand_name} — {collection_name}{f' ({full_label})' if full_label else ''}.
+
+This is for a brand training deck for retail staff. The slide should help staff understand
+the story behind this collection so they can speak to it authentically with customers.
+
+CRITICAL INSTRUCTIONS:
+- No reference documents are available for this collection.
+- Do NOT invent specific product names, piece names, or prices.
+- Do NOT make up color names, print names, or specific details.
+- Keep the content general and focus on the season/year and brand name only.
+- Use placeholder language like "this season's pieces" or "the collection" instead of specific items.
+- Write concisely - 100 words or less.
+
+Return ONLY valid JSON in this exact format:
+{{
+"title": "Collection Introduction: {collection_name}",
+"collection_story": {{
+    "narrative": "Brief general overview focusing on the season and brand (no specific products)",
+    "creative_direction": "General creative themes (no invented specifics)"
+}},
+"key_themes": {{
+    "color_palette": "To be detailed in product slides",
+    "prints_and_patterns": "To be detailed in product slides",
+    "silhouettes": "To be detailed in product slides"
+}},
+"highlights": [
+    "See individual product slides for specific pieces"
 ]
 }}{self._language_instruction(language)}"""
 
