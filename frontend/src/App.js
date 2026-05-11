@@ -2,6 +2,7 @@ import React, { useState, useEffect } from 'react';
 import { BrowserRouter, Routes, Route, Navigate, Link, useLocation } from 'react-router-dom';
 import { onAuthStateChanged } from 'firebase/auth';
 import { auth } from './firebase/config';
+import posthog from './analytics/posthog';
 import LoginPage from './pages/Login/LoginPage';
 import GoogleSignIn from './components/auth/GoogleSignIn';
 import Dashboard from './pages/Dashboard/Dashboard';
@@ -16,6 +17,19 @@ import DocumentationPage from './pages/Documentation/DocumentationPage';
 import SupportPage from './pages/Support/SupportPage';
 import 'bootstrap/dist/css/bootstrap.min.css';
 import './App.css';
+
+// Track page views on route change
+function PageViewTracker() {
+  const location = useLocation();
+
+  useEffect(() => {
+    posthog.capture('$pageview', {
+      $current_url: window.location.href,
+    });
+  }, [location.pathname]);
+
+  return null;
+}
 
 // Navigation component to show tabs
 function Navigation() {
@@ -54,9 +68,16 @@ function App() {
         const token = await user.getIdToken();
         setUser(user);
         setIdToken(token);
+        // Identify user in PostHog
+        posthog.identify(user.uid, {
+          email: user.email,
+          name: user.displayName,
+        });
       } else {
         setUser(null);
         setIdToken(null);
+        // Reset PostHog on logout
+        posthog.reset();
       }
       setLoading(false);
     });
@@ -81,6 +102,7 @@ function App() {
 
   return (
     <BrowserRouter>
+      <PageViewTracker />
       <div className="App">
         {!user ? (
           <LoginPage />

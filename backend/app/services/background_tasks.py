@@ -679,7 +679,7 @@ async def process_collection_documents_task(
                         logger.error(f"Failed to store vision chunks in Pinecone for {filename}")
 
                 else:
-                    # Text-based extraction for non-PDF files (docx, txt)
+                    # Text-based extraction for non-PDF files (docx, txt, md)
                     update_progress(
                         db, collection_id, 'document_processing',
                         status='processing',
