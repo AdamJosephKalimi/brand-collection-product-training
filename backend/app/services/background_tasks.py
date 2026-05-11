@@ -618,88 +618,122 @@ async def process_collection_documents_task(
 
             # Route to appropriate pipeline based on document type
             if document_type == 'collection_context':
-                # RAG pipeline: parse → chunk → embed → store in Pinecone
-                logger.info(f"Processing collection context document via RAG pipeline: {filename}")
-
-                update_progress(
-                    db, collection_id, 'document_processing',
-                    status='processing',
-                    current_phase=f"Parsing context document: {filename}",
-                    progress={'phase': 1, 'total_phases': 3, 'percentage': int(((idx) / len(document_ids)) * 100)}
-                )
-
-                # Parse based on file type
+                # Context document pipeline: vision analysis for PDFs, text extraction for others
+                logger.info(f"Processing collection context document: {filename}")
                 file_ext = filename.rsplit('.', 1)[-1].lower() if '.' in filename else ''
-                extracted_text = ''
 
                 if file_ext == 'pdf':
-                    # For PDFs, try text extraction first
-                    parsed = await parser_service.parse_pdf(file_bytes, filename)
-                    extracted_text = parsed.get('extracted_text', '')
+                    # Vision-based analysis for PDFs (mood boards, lookbooks)
+                    from .vision_analysis_service import vision_analysis_service
 
-                    # If minimal text extracted, use vision analysis instead
-                    # (Lookbooks/moodboards are often image-heavy with little text)
-                    if len(extracted_text.strip()) < 200:
-                        logger.info(f"PDF has minimal text ({len(extracted_text)} chars), using vision analysis")
-                        try:
-                            from .vision_analysis_service import vision_analysis_service
-                            extracted_text = await vision_analysis_service.analyze_pdf(pdf_bytes=file_bytes)
-                        except Exception as vision_error:
-                            logger.error(f"Vision analysis failed: {vision_error}, falling back to text extraction")
-                            # Keep whatever text we extracted
+                    update_progress(
+                        db, collection_id, 'document_processing',
+                        status='processing',
+                        current_phase=f"Analyzing pages with vision: {filename}",
+                        progress={'phase': 1, 'total_phases': 3, 'percentage': int(((idx) / len(document_ids)) * 100)}
+                    )
+
+                    # Analyze each page with GPT-4o vision
+                    vision_result = await vision_analysis_service.process_context_document(pdf_bytes=file_bytes)
+
+                    # Check cancellation
+                    if check_cancelled(db, collection_id, 'document_processing'):
+                        raise Exception("Processing cancelled by user")
+
+                    update_progress(
+                        db, collection_id, 'document_processing',
+                        status='processing',
+                        current_phase=f"Embedding vision summaries: {filename}",
+                        progress={'phase': 2, 'total_phases': 3, 'percentage': int(((idx + 0.5) / len(document_ids)) * 100)}
+                    )
+
+                    # Use combined summary for RAG embedding
+                    combined_summary = vision_result.get('combined_summary', '')
+
+                    # Chunk and embed the vision summaries for RAG retrieval
+                    chunks = chunking_service.create_chunks(
+                        text=combined_summary,
+                        document_id=document_id
+                    )
+
+                    success = await pinecone_service.store_document_chunks(
+                        document_id=document_id,
+                        brand_id=brand_id or '',
+                        chunks=chunks,
+                        collection_id=collection_id
+                    )
+
+                    # Update Firestore with vision summaries
+                    doc_ref.update({
+                        'vision_summaries': vision_result.get('vision_summaries', []),
+                        'combined_summary': combined_summary,
+                        'page_count': vision_result.get('page_count', 0),
+                        'status': 'processed' if success else 'failed',
+                        'chunk_count': len(chunks) if success else 0,
+                        'updated_at': datetime.utcnow()
+                    })
+
+                    if success:
+                        logger.info(f"Vision analysis complete for {filename}: {vision_result.get('page_count', 0)} pages, {len(chunks)} chunks")
                     else:
-                        logger.info(f"PDF has sufficient text ({len(extracted_text)} chars), using text extraction")
+                        logger.error(f"Failed to store vision chunks in Pinecone for {filename}")
 
-                elif file_ext == 'docx':
-                    parsed = await parser_service.parse_docx(file_bytes, filename)
-                    extracted_text = parsed.get('extracted_text', '')
-                elif file_ext == 'txt':
-                    parsed = await parser_service.parse_txt(file_bytes, filename)
-                    extracted_text = parsed.get('extracted_text', '')
                 else:
-                    logger.warning(f"Unsupported file type for RAG: {file_ext}, skipping {filename}")
-                    continue
-                if not extracted_text.strip():
-                    logger.warning(f"No text extracted from context document {filename}, skipping")
-                    continue
+                    # Text-based extraction for non-PDF files (docx, txt, md)
+                    update_progress(
+                        db, collection_id, 'document_processing',
+                        status='processing',
+                        current_phase=f"Parsing context document: {filename}",
+                        progress={'phase': 1, 'total_phases': 3, 'percentage': int(((idx) / len(document_ids)) * 100)}
+                    )
 
-                # Check cancellation
-                if check_cancelled(db, collection_id, 'document_processing'):
-                    raise Exception("Processing cancelled by user")
+                    if file_ext == 'docx':
+                        parsed = await parser_service.parse_docx(file_bytes, filename)
+                    elif file_ext in ('txt', 'md'):
+                        parsed = await parser_service.parse_txt(file_bytes, filename)
+                    else:
+                        logger.warning(f"Unsupported file type for context doc: {file_ext}, skipping {filename}")
+                        continue
 
-                update_progress(
-                    db, collection_id, 'document_processing',
-                    status='processing',
-                    current_phase=f"Chunking & embedding: {filename}",
-                    progress={'phase': 2, 'total_phases': 3, 'percentage': int(((idx + 0.5) / len(document_ids)) * 100)}
-                )
+                    extracted_text = parsed.get('extracted_text', '')
+                    if not extracted_text.strip():
+                        logger.warning(f"No text extracted from context document {filename}, skipping")
+                        continue
 
-                # Chunk the text
-                chunks = chunking_service.create_chunks(
-                    text=extracted_text,
-                    document_id=document_id
-                )
+                    # Check cancellation
+                    if check_cancelled(db, collection_id, 'document_processing'):
+                        raise Exception("Processing cancelled by user")
 
-                # Store in Pinecone with collection_id
-                success = await pinecone_service.store_document_chunks(
-                    document_id=document_id,
-                    brand_id=brand_id or '',
-                    chunks=chunks,
-                    collection_id=collection_id
-                )
+                    update_progress(
+                        db, collection_id, 'document_processing',
+                        status='processing',
+                        current_phase=f"Chunking & embedding: {filename}",
+                        progress={'phase': 2, 'total_phases': 3, 'percentage': int(((idx + 0.5) / len(document_ids)) * 100)}
+                    )
 
-                # Update Firestore document record
-                doc_ref.update({
-                    'parsed_text': extracted_text,
-                    'status': 'processed' if success else 'failed',
-                    'chunk_count': len(chunks) if success else 0,
-                    'updated_at': datetime.utcnow()
-                })
+                    chunks = chunking_service.create_chunks(
+                        text=extracted_text,
+                        document_id=document_id
+                    )
 
-                if success:
-                    logger.info(f"RAG processing complete for {filename}: {len(chunks)} chunks stored in Pinecone")
-                else:
-                    logger.error(f"Failed to store chunks in Pinecone for {filename}")
+                    success = await pinecone_service.store_document_chunks(
+                        document_id=document_id,
+                        brand_id=brand_id or '',
+                        chunks=chunks,
+                        collection_id=collection_id
+                    )
+
+                    doc_ref.update({
+                        'parsed_text': extracted_text,
+                        'status': 'processed' if success else 'failed',
+                        'chunk_count': len(chunks) if success else 0,
+                        'updated_at': datetime.utcnow()
+                    })
+
+                    if success:
+                        logger.info(f"Text RAG processing complete for {filename}: {len(chunks)} chunks")
+                    else:
+                        logger.error(f"Failed to store chunks in Pinecone for {filename}")
             else:
                 # Standard pipeline: images, text, categories, products
                 async def progress_callback(phase: int, message: str, sub_progress: dict = None):

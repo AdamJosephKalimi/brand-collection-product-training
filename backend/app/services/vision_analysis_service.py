@@ -1,19 +1,16 @@
 """
 Vision Analysis Service
 
-Analyzes PDF pages using GPT-4o vision to extract descriptions.
-Used for image-heavy context documents (lookbooks, mood boards) where
-text extraction yields little useful content.
-
-Output is plain text that gets stored in parsed_text and indexed in Pinecone
-the same way as text extraction - no special handling needed.
+Analyzes PDF pages using GPT-4o vision to extract descriptions of visual content.
+Used for context documents (lookbooks, mood boards) that are image-heavy.
 """
 
 import os
 import base64
 import asyncio
 import logging
-from typing import List, Optional
+from typing import List, Dict, Any, Optional
+from io import BytesIO
 
 import fitz  # PyMuPDF
 from openai import OpenAI
@@ -27,9 +24,9 @@ logger = logging.getLogger(__name__)
 class VisionAnalysisService:
     """Service for analyzing PDF pages using vision models."""
 
-    # Image settings
-    DEFAULT_DPI = 150
-    MAX_IMAGE_WIDTH = 1024
+    # Default image settings
+    DEFAULT_DPI = 150  # Balance between quality and token cost
+    MAX_IMAGE_WIDTH = 1024  # Resize to reduce tokens
 
     # Vision model
     VISION_MODEL = "gpt-4o"
@@ -56,40 +53,81 @@ Keep the description concise but comprehensive (150-250 words max)."""
         self.client = OpenAI(api_key=api_key)
         logger.info("VisionAnalysisService initialized")
 
-    def _render_page_to_base64(self, pdf_bytes: bytes, page_num: int) -> Optional[str]:
-        """Render a PDF page to a base64-encoded PNG image."""
+    def render_pdf_page_to_base64(
+        self,
+        pdf_bytes: bytes,
+        page_num: int,
+        dpi: int = None
+    ) -> Optional[str]:
+        """
+        Render a PDF page to a base64-encoded PNG image.
+
+        Args:
+            pdf_bytes: Raw PDF file bytes
+            page_num: Page number (0-indexed)
+            dpi: Resolution for rendering (default: 150)
+
+        Returns:
+            Base64-encoded PNG string, or None if failed
+        """
+        dpi = dpi or self.DEFAULT_DPI
+
         try:
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
 
             if page_num >= len(doc):
+                logger.warning(f"Page {page_num} out of range (doc has {len(doc)} pages)")
                 doc.close()
                 return None
 
             page = doc[page_num]
 
-            # Render at DPI
-            zoom = self.DEFAULT_DPI / 72
+            # Render at specified DPI
+            zoom = dpi / 72  # 72 is default PDF DPI
             mat = fitz.Matrix(zoom, zoom)
             pix = page.get_pixmap(matrix=mat)
 
-            # Resize if too wide
+            # Resize if too wide (reduces token cost)
             if pix.width > self.MAX_IMAGE_WIDTH:
                 scale = self.MAX_IMAGE_WIDTH / pix.width
-                zoom = (self.DEFAULT_DPI / 72) * scale
+                new_width = int(pix.width * scale)
+                new_height = int(pix.height * scale)
+                # Re-render at scaled size
+                zoom = (dpi / 72) * scale
                 mat = fitz.Matrix(zoom, zoom)
                 pix = page.get_pixmap(matrix=mat)
 
+            # Convert to PNG bytes
             png_bytes = pix.tobytes("png")
+
             doc.close()
 
+            # Encode to base64
             return base64.b64encode(png_bytes).decode("utf-8")
 
         except Exception as e:
             logger.error(f"Failed to render PDF page {page_num}: {e}")
             return None
 
-    async def _analyze_page(self, image_base64: str, page_num: int) -> str:
-        """Analyze a single page image using GPT-4o vision."""
+    async def analyze_page_image(
+        self,
+        image_base64: str,
+        page_num: int,
+        custom_prompt: str = None
+    ) -> Dict[str, Any]:
+        """
+        Analyze a page image using GPT-4o vision.
+
+        Args:
+            image_base64: Base64-encoded PNG image
+            page_num: Page number for reference
+            custom_prompt: Optional custom prompt (default: PAGE_ANALYSIS_PROMPT)
+
+        Returns:
+            Dictionary with page number and analysis
+        """
+        prompt = custom_prompt or self.PAGE_ANALYSIS_PROMPT
+
         try:
             response = self.client.chat.completions.create(
                 model=self.VISION_MODEL,
@@ -97,7 +135,7 @@ Keep the description concise but comprehensive (150-250 words max)."""
                     {
                         "role": "user",
                         "content": [
-                            {"type": "text", "text": self.PAGE_ANALYSIS_PROMPT},
+                            {"type": "text", "text": prompt},
                             {
                                 "type": "image_url",
                                 "image_url": {
@@ -112,70 +150,95 @@ Keep the description concise but comprehensive (150-250 words max)."""
                 temperature=0.3
             )
 
-            return response.choices[0].message.content.strip()
+            summary = response.choices[0].message.content.strip()
+
+            logger.info(f"Analyzed page {page_num + 1}: {len(summary)} chars")
+
+            return {
+                "page": page_num + 1,  # 1-indexed for display
+                "summary": summary
+            }
 
         except Exception as e:
             logger.error(f"Failed to analyze page {page_num}: {e}")
-            return f"[Page {page_num + 1}: Analysis failed]"
+            return {
+                "page": page_num + 1,
+                "summary": f"[Analysis failed: {str(e)}]",
+                "error": True
+            }
 
-    async def analyze_pdf(
+    async def process_context_document(
         self,
         pdf_bytes: bytes,
         max_pages: int = 50,
         parallel_limit: int = 5
-    ) -> str:
+    ) -> Dict[str, Any]:
         """
-        Analyze a PDF document using vision, returning combined text descriptions.
+        Process a context document PDF, analyzing each page with vision.
 
         Args:
             pdf_bytes: Raw PDF file bytes
-            max_pages: Maximum pages to process
-            parallel_limit: Max concurrent API calls
+            max_pages: Maximum pages to process (default: 50)
+            parallel_limit: Max concurrent API calls (default: 5)
 
         Returns:
-            Combined text description of all pages (same format as text extraction)
+            Dictionary with page summaries and combined summary
         """
         try:
             doc = fitz.open(stream=pdf_bytes, filetype="pdf")
             page_count = min(len(doc), max_pages)
             doc.close()
 
-            logger.info(f"Analyzing PDF with vision: {page_count} pages")
+            logger.info(f"Processing context document: {page_count} pages")
 
-            # Render all pages to base64
+            # Render all pages to base64 first
             page_images = []
             for i in range(page_count):
-                img_b64 = self._render_page_to_base64(pdf_bytes, i)
+                img_b64 = self.render_pdf_page_to_base64(pdf_bytes, i)
                 if img_b64:
                     page_images.append((i, img_b64))
+                else:
+                    logger.warning(f"Skipping page {i} - render failed")
 
             # Process pages in parallel batches
-            page_descriptions = []
+            page_summaries = []
 
             for batch_start in range(0, len(page_images), parallel_limit):
                 batch = page_images[batch_start:batch_start + parallel_limit]
 
+                # Create tasks for this batch
                 tasks = [
-                    self._analyze_page(img_b64, page_num)
+                    self.analyze_page_image(img_b64, page_num)
                     for page_num, img_b64 in batch
                 ]
 
+                # Run batch in parallel
                 batch_results = await asyncio.gather(*tasks)
-
-                for (page_num, _), description in zip(batch, batch_results):
-                    page_descriptions.append(f"[Page {page_num + 1}]\n{description}")
+                page_summaries.extend(batch_results)
 
                 logger.info(f"Processed pages {batch_start + 1}-{batch_start + len(batch)} of {len(page_images)}")
 
-            # Combine all descriptions into single text block
-            combined_text = "\n\n".join(page_descriptions)
+            # Sort by page number
+            page_summaries.sort(key=lambda x: x["page"])
 
-            logger.info(f"Vision analysis complete: {page_count} pages, {len(combined_text)} chars")
+            # Create combined summary for RAG
+            combined_parts = []
+            for ps in page_summaries:
+                if not ps.get("error"):
+                    combined_parts.append(f"[Page {ps['page']}]\n{ps['summary']}")
 
-            return combined_text
+            combined_summary = "\n\n".join(combined_parts)
+
+            logger.info(f"Context document processed: {len(page_summaries)} pages, {len(combined_summary)} chars total")
+
+            return {
+                "page_count": page_count,
+                "vision_summaries": page_summaries,
+                "combined_summary": combined_summary
+            }
 
         except Exception as e:
-            logger.error(f"Failed to analyze PDF with vision: {e}")
+            logger.error(f"Failed to process context document: {e}")
             raise
 
 

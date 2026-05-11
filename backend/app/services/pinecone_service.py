@@ -249,8 +249,13 @@ class PineconeService:
         query: str,
         top_k: int = 10
     ) -> List[Dict[str, Any]]:
-        """Search for relevant context within a specific brand"""
-        filter_metadata = {"brand_id": brand_id}
+        """Search for relevant context within a specific brand (brand-level docs only)"""
+        filter_metadata = {
+            "$and": [
+                {"brand_id": {"$eq": brand_id}},
+                {"collection_id": {"$exists": False}}
+            ]
+        }
         return await self.search_similar(query, top_k, filter_metadata)
 
 # Global Pinecone service instance
