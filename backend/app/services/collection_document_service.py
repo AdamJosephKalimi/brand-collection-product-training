@@ -935,24 +935,52 @@ class CollectionDocumentService:
             images_by_page[page].append(img)
         
         matched_count = 0
-        
+
         for product in structured_products:
             sku = product.get('sku')
-            if not sku:
+            product_name = product.get('product_name', '')
+
+            if not sku and not product_name:
                 product['images'] = []
                 continue
-            
-            # Find text block containing this SKU
+
+            # Find text block using multiple strategies
             text_block = None
-            for block in text_blocks:
-                if sku in block.get('text', ''):
-                    text_block = block
-                    break
-            
+            match_strategy = None
+
+            # Strategy 1: Try exact SKU match
+            if sku:
+                for block in text_blocks:
+                    if sku in block.get('text', ''):
+                        text_block = block
+                        match_strategy = 'sku'
+                        break
+
+            # Strategy 2: Try product_name match
+            if not text_block and product_name:
+                for block in text_blocks:
+                    if product_name.upper() in block.get('text', '').upper():
+                        text_block = block
+                        match_strategy = 'product_name'
+                        break
+
+            # Strategy 3: Try last part of SKU (after last hyphen)
+            # Handles cases like "AW26-CHESIRE-AARON" -> "AARON"
+            if not text_block and sku and '-' in sku:
+                sku_suffix = sku.split('-')[-1]
+                if len(sku_suffix) >= 3:  # Avoid matching single letters
+                    for block in text_blocks:
+                        if sku_suffix.upper() in block.get('text', '').upper():
+                            text_block = block
+                            match_strategy = 'sku_suffix'
+                            break
+
             if not text_block:
-                logger.warning(f"No text block found for SKU: {sku}")
+                logger.warning(f"No text block found for SKU: {sku}, name: {product_name}")
                 product['images'] = []
                 continue
+
+            logger.debug(f"Matched product via {match_strategy}: {sku or product_name}")
             
             # Get images on the same page
             page = text_block.get('page_number')
@@ -987,10 +1015,10 @@ class CollectionDocumentService:
             if closest_image:
                 product['images'] = [closest_image.get('url')]
                 matched_count += 1
-                logger.debug(f"Matched SKU {sku} to image at distance {min_distance:.1f}px")
+                logger.debug(f"Matched {sku or product_name} to image via {match_strategy} at distance {min_distance:.1f}px")
             else:
                 product['images'] = []
-        
+
         logger.info(f"✅ Matched images to {matched_count}/{len(structured_products)} products")
         return structured_products
     
