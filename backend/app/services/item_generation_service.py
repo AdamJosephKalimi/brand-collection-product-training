@@ -5,6 +5,7 @@ import logging
 import uuid
 import hashlib
 import json
+import re
 from datetime import datetime
 from typing import List, Dict, Any, Optional
 from .firebase_service import firebase_service
@@ -158,9 +159,11 @@ class ItemGenerationService:
             
             sheet = parsed['sheets'][0]
             
-            # Extract raw headers and rows
-            headers = sheet.get('raw_headers', [])
-            rows = sheet.get('raw_rows', [])
+            # Extract raw headers and rows. Many POs include title/vendor rows before
+            # the actual table headers, so normalize to the detected item table.
+            raw_headers = sheet.get('raw_headers', [])
+            raw_rows = sheet.get('raw_rows', [])
+            headers, rows = self._normalize_purchase_order_table(raw_headers, raw_rows)
             
             logger.info(f"Parsed PO: {len(headers)} columns, {len(rows)} rows")
             
@@ -174,6 +177,81 @@ class ItemGenerationService:
         except Exception as e:
             logger.error(f"Error parsing purchase order: {e}")
             raise
+
+    def _normalize_purchase_order_table(
+        self,
+        raw_headers: List[Any],
+        raw_rows: List[List[Any]]
+    ) -> tuple[List[str], List[List[Any]]]:
+        """
+        Locate the actual item table inside a PO spreadsheet.
+
+        pandas treats the first row as the header. For POs with title/vendor
+        metadata above the table, that produces headers like "PURCHASE ORDER"
+        and pushes the real ["SKU", "Color", "Size", "Quantity"] row into data.
+        """
+        candidates = [raw_headers] + (raw_rows or [])
+        best_index = None
+        best_score = 0
+
+        for idx, row in enumerate(candidates):
+            score = self._score_po_header_row(row)
+            if score > best_score:
+                best_index = idx
+                best_score = score
+
+        if best_index is None or best_score < 5:
+            return [self._clean_cell(header) for header in raw_headers], raw_rows or []
+
+        headers = [self._clean_cell(header) for header in candidates[best_index]]
+        data_rows = candidates[best_index + 1:]
+        data_rows = [
+            row for row in data_rows
+            if row and any(self._clean_cell(cell) for cell in row)
+        ]
+
+        logger.info(f"Detected PO table header at row offset {best_index}; headers={headers}")
+        return headers, data_rows
+
+    def _score_po_header_row(self, row: List[Any]) -> int:
+        """Score a candidate row for how much it looks like PO item headers."""
+        if not row:
+            return 0
+
+        score = 0
+        normalized_cells = [self._normalize_label(cell) for cell in row]
+        non_empty_count = len([cell for cell in normalized_cells if cell])
+
+        for cell in normalized_cells:
+            if not cell:
+                continue
+            if cell in {'sku', 'style', 'style number', 'style no', 'style #', 'item', 'item number', 'product code'}:
+                score += 4
+            elif any(token in cell for token in ('sku', 'style', 'product code', 'item number')):
+                score += 3
+            elif cell in {'color', 'colour', 'colorway', 'color code'}:
+                score += 2
+            elif cell in {'size', 'sizes', 'size range'}:
+                score += 2
+            elif cell in {'qty', 'quantity', 'units', 'ordered', 'order qty'}:
+                score += 2
+
+        if non_empty_count >= 3:
+            score += 1
+
+        return score
+
+    def _clean_cell(self, value: Any) -> str:
+        """Convert spreadsheet cell values to stable strings for header matching."""
+        if value is None:
+            return ''
+        value = str(value).strip()
+        return '' if value.lower() == 'nan' else value
+
+    def _normalize_label(self, value: Any) -> str:
+        value = self._clean_cell(value).lower()
+        value = re.sub(r'\s+', ' ', value)
+        return value.strip()
     
     async def identify_columns_with_llm(self, headers: List[str], sample_rows: List[List[Any]]) -> Dict[str, Any]:
         """
@@ -188,6 +266,11 @@ class ItemGenerationService:
         """
         try:
             logger.info("Identifying columns using LLM")
+
+            inferred_mapping = self._infer_column_mapping_from_headers(headers)
+            if inferred_mapping.get('sku_column') is not None:
+                logger.info(f"Column mapping inferred from headers: {inferred_mapping}")
+                return inferred_mapping
             
             # Prepare data for LLM
             # Format: Show headers with indices and sample data
@@ -247,6 +330,52 @@ Rules:
         except Exception as e:
             logger.error(f"Error identifying columns: {e}")
             raise
+
+    def _infer_column_mapping_from_headers(self, headers: List[str]) -> Dict[str, Any]:
+        """Infer common PO columns without an LLM when headers are unambiguous."""
+        mapping = {
+            'sku_column': None,
+            'color_column': None,
+            'size_column': None,
+            'quantity_column': None
+        }
+
+        for idx, header in enumerate(headers):
+            label = self._normalize_label(header)
+            if not label or label.startswith('unnamed:'):
+                continue
+
+            if mapping['sku_column'] is None and (
+                label in {'sku', 'style', 'style number', 'style no', 'style #', 'product code'}
+                or 'sku' in label
+                or 'style' in label
+            ):
+                mapping['sku_column'] = idx
+                continue
+
+            if mapping['color_column'] is None and (
+                label in {'color', 'colour', 'colorway', 'color code'}
+                or 'color' in label
+                or 'colour' in label
+            ):
+                mapping['color_column'] = idx
+                continue
+
+            if mapping['size_column'] is None and (
+                label in {'size', 'sizes', 'size range'}
+                or label.startswith('size ')
+            ):
+                mapping['size_column'] = idx
+                continue
+
+            if mapping['quantity_column'] is None and (
+                label in {'qty', 'quantity', 'units', 'ordered', 'order qty'}
+                or 'quantity' in label
+                or label.endswith(' qty')
+            ):
+                mapping['quantity_column'] = idx
+
+        return mapping
     
     async def extract_sku_data(self, parsed_data: Dict[str, Any], column_mapping: Dict[str, Any]) -> List[Dict[str, Any]]:
         """
